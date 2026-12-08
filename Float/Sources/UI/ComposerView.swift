@@ -91,7 +91,9 @@ struct ComposerView: View {
     private var inputRow: some View {
         @Bindable var store = store
         let voice = store.voice
-        return HStack(alignment: .bottom, spacing: 8) {
+        // A one-line draft sits between the buttons; once it wraps, it takes the full width above them.
+        return ComposerRowLayout(rowHeight: rowHeight) {
+            HStack(spacing: 8) {
                 IconButton(symbol: "plus", help: "Attach files (⌘O)") { store.chooseFiles(over: NSApp.keyWindow) }
                     .frame(height: rowHeight)
                 if store.messages.isEmpty && !store.voice.isConversing && !store.isOpeningSession && !store.showingHistory {
@@ -100,35 +102,37 @@ struct ComposerView: View {
                         .frame(height: rowHeight)
                         .transition(.scale.combined(with: .opacity))
                 }
+            }
 
-                ZStack(alignment: .leading) {
-                    if voice.isListening {
-                        HStack(spacing: 10) {
-                            LevelBars(level: voice.level)
-                            Text(voice.transcript.isEmpty ? "Listening…" : voice.transcript)
-                                .font(.app(17))
-                                .foregroundStyle(voice.transcript.isEmpty ? .secondary : .primary)
-                                .lineLimit(3)
-                                .contentTransition(.opacity)
-                                .animation(.easeOut(duration: 0.15), value: voice.transcript)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    } else if UIPreview.isFlat {
-                        // Debug snapshots: ImageRenderer can't draw the AppKit-backed text field.
-                        Text(placeholder).font(.app(17)).foregroundStyle(.tertiary)
-                    } else {
-                        TextField(placeholder, text: $store.draft, axis: .vertical)
-                            .textFieldStyle(.plain)
+            ZStack(alignment: .leading) {
+                if voice.isListening {
+                    HStack(spacing: 10) {
+                        LevelBars(level: voice.level)
+                        Text(voice.transcript.isEmpty ? "Listening…" : voice.transcript)
                             .font(.app(17))
-                            .lineLimit(1...8)
-                            .focused($focused)
-                            .onSubmit { store.send() }
-                            .transition(.opacity)
+                            .foregroundStyle(voice.transcript.isEmpty ? .secondary : .primary)
+                            .lineLimit(3)
+                            .contentTransition(.opacity)
+                            .animation(.easeOut(duration: 0.15), value: voice.transcript)
                     }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else if UIPreview.isFlat {
+                    // Debug snapshots: ImageRenderer can't draw the AppKit-backed text field.
+                    Text(placeholder).font(.app(17)).foregroundStyle(.tertiary)
+                } else {
+                    TextField(placeholder, text: $store.draft, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.app(17))
+                        .lineLimit(1...8)
+                        .focused($focused)
+                        .onSubmit { store.send() }
+                        .transition(.opacity)
                 }
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+            }
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
 
+            HStack(spacing: 8) {
                 if !inPill && !store.currentModel.isEmpty {
                     // Before a chat starts there's no header, so the model you'll start with sits here.
                     ModelChip().frame(height: rowHeight)
@@ -138,6 +142,7 @@ struct ComposerView: View {
                 conversationButton.frame(height: rowHeight)
                 sendButton.frame(height: rowHeight)
             }
+        }
     }
 
     static let buttonSize: CGFloat = 32
@@ -228,6 +233,63 @@ struct ComposerView: View {
         .allowsHitTesting(false)
     }
 
+}
+
+/// Lays out [leading buttons, field, trailing buttons]. While the field fits on one line it sits
+/// inline between them; when it wraps it spans the full width above a row holding both button
+/// groups. The field stays the same view either way, so it keeps focus and its caret.
+private struct ComposerRowLayout: Layout {
+    let rowHeight: CGFloat
+    var spacing: CGFloat = 8
+    var stackSpacing: CGFloat = 4
+
+    private struct Plan {
+        var stacked: Bool
+        var leading: CGSize
+        var field: CGSize
+        var trailing: CGSize
+        var size: CGSize
+    }
+
+    private func plan(_ proposal: ProposedViewSize, _ subviews: Subviews) -> Plan {
+        let leading = subviews[0].sizeThatFits(.unspecified)
+        let trailing = subviews[2].sizeThatFits(.unspecified)
+        let gaps = (leading.width > 0 ? spacing : 0) + (trailing.width > 0 ? spacing : 0)
+        let width = proposal.width ?? (leading.width + trailing.width + gaps + 200)
+        let inlineWidth = max(0, width - leading.width - trailing.width - gaps)
+        let inlineField = subviews[1].sizeThatFits(.init(width: inlineWidth, height: nil))
+        if inlineField.height <= rowHeight + 1 {
+            let h = max(inlineField.height, leading.height, trailing.height)
+            return Plan(stacked: false, leading: leading,
+                        field: CGSize(width: inlineWidth, height: inlineField.height),
+                        trailing: trailing, size: CGSize(width: width, height: h))
+        }
+        let field = subviews[1].sizeThatFits(.init(width: width, height: nil))
+        let row = max(leading.height, trailing.height)
+        return Plan(stacked: true, leading: leading, field: CGSize(width: width, height: field.height),
+                    trailing: trailing, size: CGSize(width: width, height: field.height + stackSpacing + row))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        plan(proposal, subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let p = plan(ProposedViewSize(width: bounds.width, height: nil), subviews)
+        let fieldProposal = ProposedViewSize(p.field)
+        if p.stacked {
+            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY), proposal: fieldProposal)
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.maxY), anchor: .bottomLeading, proposal: .unspecified)
+            subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.maxY), anchor: .bottomTrailing, proposal: .unspecified)
+        } else {
+            // Bottom-aligned, so the buttons stay with the last line.
+            var x = bounds.minX
+            subviews[0].place(at: CGPoint(x: x, y: bounds.maxY), anchor: .bottomLeading, proposal: .unspecified)
+            if p.leading.width > 0 { x += p.leading.width + spacing }
+            subviews[1].place(at: CGPoint(x: x, y: bounds.maxY), anchor: .bottomLeading, proposal: fieldProposal)
+            subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.maxY), anchor: .bottomTrailing, proposal: .unspecified)
+        }
+    }
 }
 
 /// The compact bar's model: just its name, quiet until you point at it, opening the same picker as
