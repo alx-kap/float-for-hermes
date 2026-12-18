@@ -194,10 +194,21 @@ final class ChatStore {
         return try await t.value
     }
 
+    /// Older gateways take `inline_images: false` (images as "[image]" instead of data URIs); the
+    /// canonical gateway's `session.resume` contract has no such key and refuses it as `invalid_params`.
+    private var resumeTakesInlineImages = true
+
     private func resume(_ stored: String) async throws -> String {
-        let res = try await gateway.call("session.resume", [
-            "session_id": stored, "profile": prefs.profile, "inline_images": false,
-        ])
+        var params: JSON = ["session_id": stored, "profile": prefs.profile]
+        if resumeTakesInlineImages { params["inline_images"] = false }
+        let res: JSON
+        do {
+            res = try await gateway.call("session.resume", params)
+        } catch let e as RPCError where resumeTakesInlineImages && (e.code == 4001 || e.message.contains("invalid_params")) {
+            resumeTakesInlineImages = false
+            params.removeValue(forKey: "inline_images")
+            res = try await gateway.call("session.resume", params)
+        }
         guard let sid = res["session_id"] as? String else { throw RPCError(code: 0, message: "Couldn't open that chat") }
         adopt(res, sid: sid, stored: res["stored_session_id"] as? String ?? stored)
         return sid
