@@ -600,6 +600,31 @@ final class ChatStore {
         }
     }
 
+    /// Newer gateways refuse `config.set key=model` (`use_session_mutation_model`): a model pick is a
+    /// `session.mutate` fenced by the session's revision and execution generation.
+    private var modelPickIsMutation = false
+
+    private func mutateModel(_ choice: ModelChoice, sid: String) async throws {
+        var payload: JSON = ["model": choice.model]
+        if !choice.provider.isEmpty { payload["provider"] = choice.provider }
+        for attempt in 0..<2 {
+            // The fence comes from a fresh snapshot of the session; skip its transcript.
+            let snap = try await gateway.call("session.resume", ["session_id": sid, "omit_messages": true])
+            guard let revision = (snap["revision"] as? NSNumber)?.intValue,
+                  let generation = (snap["execution_generation"] as? NSNumber)?.intValue else {
+                throw RPCError(code: 0, message: "Couldn't switch models: the gateway didn't report the chat's revision")
+            }
+            let res = try await gateway.call("session.mutate", [
+                "session_id": sid, "request_id": UUID().uuidString, "operation": "model", "payload": payload,
+                "expected_revision": revision, "expected_generation": generation,
+            ])
+            // A guarded (expensive) model: accept it once with the gateway's token, as config.set did.
+            guard res["status"] as? String == "confirmation_required", let token = res["confirm"] as? String else { return }
+            if attempt == 1 { throw RPCError(code: 0, message: res["confirm_message"] as? String ?? "Couldn't switch to \(choice.model)") }
+            payload["confirm"] = token
+        }
+    }
+
     func selectModel(_ choice: ModelChoice) {
         let previous = (currentModel, currentProvider)
         withAnimation(.snappy) {
@@ -609,11 +634,20 @@ final class ChatStore {
         Task {
             do {
                 let sid = try await ensureSession()
-                var params: JSON = ["key": "model", "value": "\(choice.model) --provider \(choice.provider)", "session_id": sid]
-                var res = try await gateway.call("config.set", params)
-                if res["confirm_required"] as? Bool == true {
-                    params["confirm_expensive_model"] = true
-                    res = try await gateway.call("config.set", params)
+                if modelPickIsMutation {
+                    try await mutateModel(choice, sid: sid)
+                } else {
+                    do {
+                        var params: JSON = ["key": "model", "value": "\(choice.model) --provider \(choice.provider)", "session_id": sid]
+                        var res = try await gateway.call("config.set", params)
+                        if res["confirm_required"] as? Bool == true {
+                            params["confirm_expensive_model"] = true
+                            res = try await gateway.call("config.set", params)
+                        }
+                    } catch let e as RPCError where e.message.contains("use_session_mutation_model") {
+                        modelPickIsMutation = true
+                        try await mutateModel(choice, sid: sid)
+                    }
                 }
                 await refreshUsage()
             } catch {
