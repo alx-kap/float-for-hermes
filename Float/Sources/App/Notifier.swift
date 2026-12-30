@@ -10,17 +10,19 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private(set) var authorization: UNAuthorizationStatus = .notDetermined
     @ObservationIgnored var onOpen: (() -> Void)?
-    @ObservationIgnored private let center = UNUserNotificationCenter.current()
+    /// Nil outside an app bundle (unit tests), where asking for the center crashes.
+    @ObservationIgnored private let center = Bundle.main.bundlePath.hasSuffix(".app") ? UNUserNotificationCenter.current() : nil
 
     private override init() {
         super.init()
-        center.delegate = self
+        center?.delegate = self
         Task { await refresh() }
     }
 
     var isDenied: Bool { authorization == .denied }
 
     func refresh() async {
+        guard let center else { return }
         authorization = await center.notificationSettings().authorizationStatus
     }
 
@@ -29,7 +31,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func ensureAuthorized() async -> Bool {
         await refresh()
         if authorization == .notDetermined {
-            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+            _ = try? await center?.requestAuthorization(options: [.alert, .sound])
             await refresh()
         }
         return authorization == .authorized || authorization == .provisional
@@ -44,16 +46,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.body = body
             content.sound = .default
             content.threadIdentifier = thread
-            try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            try? await center?.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
     }
 
     func withdraw(_ id: String) {
-        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center?.removeDeliveredNotifications(withIdentifiers: [id])
     }
 
     func clearAll() {
-        center.removeAllDeliveredNotifications()
+        center?.removeAllDeliveredNotifications()
     }
 
     func openSystemSettings() {

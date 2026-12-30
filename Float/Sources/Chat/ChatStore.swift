@@ -7,6 +7,7 @@ import SwiftUI
 final class ChatStore {
     let auth: AuthManager
     let gateway: GatewayClient
+    let api: SessionAPI
     let voice: VoiceEngine
     private let prefs = Preferences.shared
 
@@ -48,6 +49,9 @@ final class ChatStore {
     @ObservationIgnored private var queuedSend: QueuedSend?
     /// Identifies the send currently getting to the gateway; clearing it abandons that attempt.
     @ObservationIgnored private var deliveryToken: UUID?
+    /// The current send hasn't been handed to Hermes yet, so Stop can still call it off here.
+    @ObservationIgnored private var deliveryUnsent = false
+    @ObservationIgnored private var deliveryBubble: UUID?
     @ObservationIgnored private var queueTask: Task<Void, Never>?
 
     private struct QueuedSend {
@@ -80,6 +84,9 @@ final class ChatStore {
 
     private(set) var sessionId: String?
     private var streamingIndex: Int?
+    /// Names the last message handed to Hermes, so Stop can withdraw it if its turn hasn't started.
+    @ObservationIgnored private var submissionId: String?
+    @ObservationIgnored private var titleRefresh: Task<Void, Never>?
     private var sessionTask: Task<String, Error>?
 
     private var storedSessionKey: String { "storedSession:\(prefs.gatewayURL):\(prefs.profile)" }
@@ -89,16 +96,25 @@ final class ChatStore {
     init() {
         auth = AuthManager()
         gateway = GatewayClient(auth: auth)
+        api = SessionAPI(gateway: gateway)
         voice = VoiceEngine()
         MediaLoader.shared.auth = auth
         gateway.onEvent = { [weak self] type, sid, payload in self?.handleEvent(type, sid, payload) }
         gateway.onServerRequest = { [weak self] id, method, params in self?.handleServerRequest(id, method, params) }
-        gateway.onReconnect = { [weak self] in
-            // Runtime session ids don't survive a socket; rebind to the stored session.
-            self?.sessionId = nil
-            Task { await self?.flushQueue() }
-        }
+        gateway.onReconnect = { [weak self] in self?.rebind() }
         voice.onUtterance = { [weak self] text in self?.sendVoice(text) }
+    }
+
+    /// Runtime session ids and subscriptions don't survive a socket. Reopen the chat, so a reply that was
+    /// streaming carries on (or shows up finished) and questions asked meanwhile appear.
+    private func rebind() {
+        api.connectionReplaced()
+        let hadSession = sessionId != nil
+        sessionId = nil
+        Task {
+            if hadSession { _ = try? await ensureSession() }
+            await flushQueue()
+        }
     }
 
     var activeBot: BotProfile? { bots.first { $0.name == prefs.profile } }
@@ -138,9 +154,17 @@ final class ChatStore {
     }
 
     func newChat() {
-        if isBusy { interrupt() }
+        let (wasBusy, submission) = (isBusy, submissionId)
+        if wasBusy { voice.stopSpeaking() }
+        deliveryToken = nil
+        isBusy = false
         UserDefaults.standard.removeObject(forKey: storedSessionKey)
-        if let sid = sessionId { Task { try? await gateway.call("session.close", ["session_id": sid]) } }
+        if let sid = sessionId {
+            Task {
+                if wasBusy { _ = try? await api.interrupt(sid, submission: submission) }
+                try? await api.close(sid)
+            }
+        }
         sessionId = nil
         streamingIndex = nil
         withAnimation(.smooth(duration: 0.35)) {
@@ -175,7 +199,7 @@ final class ChatStore {
         if let t = sessionTask { return try await t.value }
         return try await bindSession {
             if let stored = self.currentStoredId, let sid = try? await self.resume(stored) { return sid }
-            let res = try await self.gateway.call("session.create", ["profile": self.prefs.profile, "source": "desktop"])
+            let res = try await self.api.create(profile: self.prefs.profile)
             guard let sid = res["session_id"] as? String else { throw RPCError(code: 0, message: "No session id") }
             let (wanted, wantedFast) = (self.thinking, self.fastMode)
             self.adopt(res, sid: sid, stored: res["stored_session_id"] as? String)
@@ -194,21 +218,8 @@ final class ChatStore {
         return try await t.value
     }
 
-    /// Older gateways take `inline_images: false` (images as "[image]" instead of data URIs); the
-    /// canonical gateway's `session.resume` contract has no such key and refuses it as `invalid_params`.
-    private var resumeTakesInlineImages = true
-
     private func resume(_ stored: String) async throws -> String {
-        var params: JSON = ["session_id": stored, "profile": prefs.profile]
-        if resumeTakesInlineImages { params["inline_images"] = false }
-        let res: JSON
-        do {
-            res = try await gateway.call("session.resume", params)
-        } catch let e as RPCError where resumeTakesInlineImages && (e.code == 4001 || e.message.contains("invalid_params")) {
-            resumeTakesInlineImages = false
-            params.removeValue(forKey: "inline_images")
-            res = try await gateway.call("session.resume", params)
-        }
+        let res = try await api.resume(stored, profile: prefs.profile)
         guard let sid = res["session_id"] as? String else { throw RPCError(code: 0, message: "Couldn't open that chat") }
         adopt(res, sid: sid, stored: res["stored_session_id"] as? String ?? stored)
         return sid
@@ -221,24 +232,29 @@ final class ChatStore {
         let history = Self.transcript(res["messages"] as? [JSON] ?? [])
         if messages.isEmpty || !history.isEmpty {
             // A message still waiting to go out isn't in the stored transcript yet: keep it at the end.
-            let waiting = messages.filter(\.queued)
+            let waiting = messages.filter { $0.queued || (deliveryUnsent && $0.id == deliveryBubble) }
             withAnimation(.smooth(duration: 0.3)) { messages = Array(history.suffix(200)) + waiting }
         }
         Task { await refreshUsage() }
-        if res["running"] as? Bool == true { isBusy = true }
+        // The transcript replaced the bubble a reply was streaming into; what's still to come starts a new one.
+        streamingIndex = nil
+        isBusy = res["running"] as? Bool == true || queuedSend != nil || deliveryUnsent
         // Questions still waiting from before we (re)attached; nothing listed means none are open.
         let open = res["open_requests"] as? [JSON] ?? []
-        let openIds = Set(open.compactMap { $0["id"] as? String })
-        withAnimation(.snappy) { prompts.removeAll { $0.sessionId != sid && !openIds.contains($0.id) } }
+        let waiting = (res["prompts"] as? [JSON] ?? []).compactMap {
+            GatewayPrompt(kind: $0["kind"] as? String ?? "", sessionId: sid, prompt: $0)
+        }
+        let openIds = Set(open.compactMap { $0["id"] as? String } + waiting.map(\.id))
+        withAnimation(.snappy) { prompts.removeAll { !openIds.contains($0.id) } }
         for r in open {
             if let id = r["id"] as? String, let method = r["method"] as? String {
                 handleServerRequest(id, method, r["params"] as? JSON ?? [:])
             }
         }
+        waiting.forEach(show)
         if let stored, let row = sessions.first(where: { $0.id == stored }), !row.title.isEmpty { currentTitle = row.title }
         Task {
-            if let r = try? await gateway.call("session.title", ["session_id": sid]),
-               let t = r["title"] as? String, !t.isEmpty, sessionId == sid { currentTitle = t }
+            if let t = try? await api.title(sid), !t.isEmpty, sessionId == sid { currentTitle = t }
         }
     }
 
@@ -251,7 +267,7 @@ final class ChatStore {
             if let t = turn, !t.text.isEmpty || !t.tools.isEmpty { out.append(t) }
             turn = nil
         }
-        for m in rows {
+        for m in rows where m["display_kind"] as? String != "hidden" {
             let date = (m["timestamp"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
             let text = messageText(m)
             switch m["role"] as? String ?? "" {
@@ -269,6 +285,7 @@ final class ChatStore {
                     if let date { turn?.date = date }
                 }
                 if !text.isEmpty { turn?.text = text }
+                if m["display_kind"] as? String == "failed_turn" { turn?.failed = true }
                 if let r = m["reasoning"] as? String, !r.isEmpty { turn?.reasoning += r }
             case "tool":
                 if turn == nil { turn = ChatMessage(role: .assistant, text: "") }
@@ -334,21 +351,22 @@ final class ChatStore {
         let profile = prefs.profile
         isLoadingSessions = true
         defer { isLoadingSessions = false }
-        guard let res = try? await gateway.call("session.list", ["profile": profile, "limit": 100]),
-              profile == prefs.profile else { return }
-        let rows = (res["sessions"] as? [JSON] ?? []).compactMap(SessionSummary.init)
+        guard let list = try? await api.list(profile: profile, limit: 100), profile == prefs.profile else { return }
+        let rows = list.compactMap(SessionSummary.init)
         withAnimation(.snappy) { sessions = rows.filter { ($0.messageCount > 0 && !$0.isAutomated) || $0.id == currentStoredId } }
         if let row = sessions.first(where: { $0.id == currentStoredId }), !row.title.isEmpty { currentTitle = row.title }
     }
 
     /// Switch the panel to a stored chat. A turn still running in the old chat keeps going on the gateway.
-    func openSession(_ s: SessionSummary) {
+    func openSession(_ s: SessionSummary) { openSession(id: s.id, title: s.title) }
+
+    func openSession(id: String, title: String) {
         closeHistory()
-        guard s.id != currentStoredId || sessionId == nil else { return }
+        guard id != currentStoredId || sessionId == nil else { return }
         let previous = currentStoredId
         voice.stopSpeaking()
-        if let sid = sessionId, !isBusy { Task { try? await gateway.call("session.close", ["session_id": sid]) } }
-        UserDefaults.standard.set(s.id, forKey: storedSessionKey)
+        if let sid = sessionId, !isBusy { Task { try? await api.close(sid) } }
+        UserDefaults.standard.set(id, forKey: storedSessionKey)
         sessionId = nil
         streamingIndex = nil
         withAnimation(.smooth(duration: 0.3)) {
@@ -356,12 +374,12 @@ final class ChatStore {
             resetChatState()
             status = ""
             isBusy = false
-            currentTitle = s.title
+            currentTitle = title
             isOpeningSession = true
         }
         Task {
             do {
-                _ = try await bindSession { try await self.resume(s.id) }
+                _ = try await bindSession { try await self.resume(id) }
                 await refreshModels()
             } catch {
                 report(error)
@@ -382,8 +400,7 @@ final class ChatStore {
         Task {
             do {
                 let sid = try await ensureSession()
-                let r = try await gateway.call("session.title", ["session_id": sid, "title": t])
-                if let v = r["title"] as? String, !v.isEmpty { currentTitle = v }
+                if let v = try await api.title(sid, set: t), !v.isEmpty { currentTitle = v }
                 await refreshSessions()
             } catch {
                 currentTitle = old
@@ -397,7 +414,7 @@ final class ChatStore {
         removeFromList(s)
         Task {
             do {
-                try await gateway.call("session.archive", ["session_id": s.id, "archived": true, "profile": prefs.profile])
+                try await api.archive(s.id, profile: prefs.profile)
                 if s.id == currentStoredId { newChat() }
             } catch {
                 report(error)
@@ -415,9 +432,9 @@ final class ChatStore {
                 // The gateway refuses to delete a chat that is open, so let go of it first.
                 if isCurrent {
                     newChat()
-                    if let live { try? await gateway.call("session.close", ["session_id": live]) }
+                    if let live { try? await api.close(live) }
                 }
-                try await gateway.call("session.delete", ["session_id": s.id, "profile": prefs.profile])
+                try await api.delete(s.id, profile: prefs.profile)
             } catch {
                 report(error)
                 await refreshSessions()
@@ -435,7 +452,12 @@ final class ChatStore {
     private func applyInfo(_ info: JSON) {
         if let m = info["model"] as? String, !m.isEmpty { currentModel = m }
         if let p = info["provider"] as? String, !p.isEmpty { currentProvider = p }
-        if let running = info["running"] as? Bool, !running, streamingIndex == nil { isBusy = false }
+        // A message Hermes has queued but not started isn't "running" yet; it's still on its way.
+        let hasPending = !(info["pending"] as? [JSON] ?? []).isEmpty
+        if let running = info["running"] as? Bool, !running, !hasPending, !deliveryUnsent, queuedSend == nil, streamingIndex == nil {
+            isBusy = false
+        }
+        if let t = info["title"] as? String, !t.isEmpty { currentTitle = t }
         // "" is the provider's default, which Hermes treats as medium.
         if let e = info["reasoning_effort"] as? String { thinking = ThinkingLevel(gateway: e.isEmpty ? "medium" : e) }
         if let w = info["reasoning_effort_wire"] as? String {
@@ -600,31 +622,6 @@ final class ChatStore {
         }
     }
 
-    /// Newer gateways refuse `config.set key=model` (`use_session_mutation_model`): a model pick is a
-    /// `session.mutate` fenced by the session's revision and execution generation.
-    private var modelPickIsMutation = false
-
-    private func mutateModel(_ choice: ModelChoice, sid: String) async throws {
-        var payload: JSON = ["model": choice.model]
-        if !choice.provider.isEmpty { payload["provider"] = choice.provider }
-        for attempt in 0..<2 {
-            // The fence comes from a fresh snapshot of the session; skip its transcript.
-            let snap = try await gateway.call("session.resume", ["session_id": sid, "omit_messages": true])
-            guard let revision = (snap["revision"] as? NSNumber)?.intValue,
-                  let generation = (snap["execution_generation"] as? NSNumber)?.intValue else {
-                throw RPCError(code: 0, message: "Couldn't switch models: the gateway didn't report the chat's revision")
-            }
-            let res = try await gateway.call("session.mutate", [
-                "session_id": sid, "request_id": UUID().uuidString, "operation": "model", "payload": payload,
-                "expected_revision": revision, "expected_generation": generation,
-            ])
-            // A guarded (expensive) model: accept it once with the gateway's token, as config.set did.
-            guard res["status"] as? String == "confirmation_required", let token = res["confirm"] as? String else { return }
-            if attempt == 1 { throw RPCError(code: 0, message: res["confirm_message"] as? String ?? "Couldn't switch to \(choice.model)") }
-            payload["confirm"] = token
-        }
-    }
-
     func selectModel(_ choice: ModelChoice) {
         let previous = (currentModel, currentProvider)
         withAnimation(.snappy) {
@@ -634,21 +631,7 @@ final class ChatStore {
         Task {
             do {
                 let sid = try await ensureSession()
-                if modelPickIsMutation {
-                    try await mutateModel(choice, sid: sid)
-                } else {
-                    do {
-                        var params: JSON = ["key": "model", "value": "\(choice.model) --provider \(choice.provider)", "session_id": sid]
-                        var res = try await gateway.call("config.set", params)
-                        if res["confirm_required"] as? Bool == true {
-                            params["confirm_expensive_model"] = true
-                            res = try await gateway.call("config.set", params)
-                        }
-                    } catch let e as RPCError where e.message.contains("use_session_mutation_model") {
-                        modelPickIsMutation = true
-                        try await mutateModel(choice, sid: sid)
-                    }
-                }
+                try await api.setModel(choice.model, provider: choice.provider, in: sid)
                 await refreshUsage()
             } catch {
                 (currentModel, currentProvider) = previous
@@ -730,6 +713,8 @@ final class ChatStore {
         }
         let token = UUID()
         deliveryToken = token
+        deliveryUnsent = true
+        deliveryBubble = bubble
         var submitting = false
         let attempt = QueuedSend(bubble: bubble, text: text, files: files, rawPrompt: rawPrompt,
                                  voiceTurn: voiceTurn, replacing: old, submitAttempted: false)
@@ -739,6 +724,7 @@ final class ChatStore {
             try? await Task.sleep(for: .seconds(1.5))
             guard deliveryToken == token, !submitting, gateway.state != .connected else { return }
             deliveryToken = nil
+            deliveryUnsent = false
             status = ""
             queue(attempt)
         }
@@ -770,13 +756,14 @@ final class ChatStore {
                     messages[i].sentPrompt = prompt
                     messages[i].files = files.filter(\.isImage)  // non-image refs now live in the prompt
                 }
-                var params: JSON = ["session_id": sid, "text": prompt]
-                if voiceTurn { params["voice_turn"] = true }
                 guard deliveryToken == token else { return }
                 submitting = true
-                try await gateway.call("prompt.submit", params)
+                deliveryUnsent = false
+                submissionId = token.uuidString
+                try await api.submit(prompt, submission: token.uuidString, voiceTurn: voiceTurn, to: sid)
             } catch {
                 guard deliveryToken == token else { return }
+                deliveryUnsent = false
                 status = ""
                 if isConnectionLost(error) {
                     // Keep it and send it when the gateway is back, rather than failing.
@@ -795,10 +782,8 @@ final class ChatStore {
     }
 
     private func undoLastTurn(ifItIs text: String, sid: String) async throws {
-        let res = try await gateway.call("session.history", ["session_id": sid])
-        guard let last = (res["messages"] as? [JSON] ?? []).last(where: { $0["role"] as? String == "user" }),
-              Self.userDisplay(Self.messageText(last)).0 == text.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        try await gateway.call("session.undo", ["session_id": sid, "intent": "retry"])
+        let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await api.undoLastTurn(sid) { Self.userDisplay(Self.messageText($0)).0 == wanted }
     }
 
     // MARK: Offline queue
@@ -835,8 +820,7 @@ final class ChatStore {
             withAnimation(.snappy) { messages[i].queued = false }
         }
         if q.submitAttempted, let sid = try? await ensureSession(),
-           let res = try? await gateway.call("session.history", ["session_id": sid]),
-           let last = (res["messages"] as? [JSON] ?? []).last(where: { $0["role"] as? String == "user" }),
+           let last = try? await api.lastUserRow(sid),
            Self.userDisplay(Self.messageText(last)).0 == q.text {
             // It made it before the line dropped; the reopened chat already shows it (and the reply, if done).
             withAnimation(.snappy) {
@@ -852,6 +836,7 @@ final class ChatStore {
     /// Stop a send that hasn't reached Hermes yet; the message stays with a Retry.
     private func abandonDelivery() {
         deliveryToken = nil
+        deliveryUnsent = false
         status = ""
         isBusy = false
         if let i = messages.lastIndex(where: { $0.role == .user }) {
@@ -875,7 +860,7 @@ final class ChatStore {
     // MARK: Usage
 
     func refreshUsage() async {
-        guard let sid = sessionId, let res = try? await gateway.call("session.usage", ["session_id": sid]),
+        guard let sid = sessionId, let res = try? await api.usage(sid),
               sid == sessionId else { return }
         withAnimation(.snappy) { usage = UsageInfo(res) ?? usage }
     }
@@ -905,7 +890,7 @@ final class ChatStore {
 
     // MARK: Retry, regenerate, edit
 
-    private var lastUserIndex: Int? { messages.lastIndex { $0.role == .user } }
+    private var lastUserIndex: Int? { messages.lastIndex { $0.role == .user && !$0.isCommand } }
 
     /// Regenerate and retry need an idle chat with something to resend.
     var canRegenerate: Bool {
@@ -991,9 +976,34 @@ final class ChatStore {
     func interrupt() {
         voice.stopSpeaking()
         if queuedSend != nil { return cancelQueuedSend(markFailed: true) }
-        if deliveryToken != nil, gateway.state != .connected { return abandonDelivery() }
+        if deliveryToken != nil, deliveryUnsent || gateway.state != .connected { return abandonDelivery() }
         guard let sid = sessionId else { return }
-        Task { try? await gateway.call("session.interrupt", ["session_id": sid]) }
+        Task {
+            do {
+                // Nothing was running after all: its ending never reached us, so don't keep waiting for it.
+                if try await !api.interrupt(sid, submission: submissionId), sid == sessionId { settleTurn() }
+            } catch { if sid == sessionId { report(error) } }
+        }
+    }
+
+    /// Stop showing a turn as running when no `message.complete` is coming for it.
+    private func settleTurn() {
+        withAnimation(.smooth(duration: 0.3)) {
+            if let i = streamingIndex, i < messages.count { messages[i].isStreaming = false }
+            isBusy = false
+            status = ""
+        }
+        streamingIndex = nil
+        voice.turnEndedWithoutSpeech()
+    }
+
+    /// Drops the last message and its reply (`/undo`).
+    func undoLastMessage() async throws {
+        let sid = try await ensureSession()
+        try await api.undoLastTurn(sid) { _ in true }
+        guard let u = lastUserIndex else { return }
+        if draft.isEmpty { draft = messages[u].text }
+        withAnimation(.smooth(duration: 0.3)) { messages.removeSubrange(u...) }
     }
 
     // MARK: Prompts
@@ -1008,14 +1018,25 @@ final class ChatStore {
 
     func respondToApproval(_ choice: String) {
         guard let p = activePrompt, case .approval = p.kind else { return }
-        gateway.respond(id: p.id, result: ["choice": choice])
+        settle(p, answer: choice, result: ["choice": choice])
+    }
+
+    /// Answers a whole prompt the way it was asked: a call for one that came as an event, else a response.
+    private func settle(_ p: GatewayPrompt, answer: String, result: JSON) {
         removePrompt(p.id)
+        guard p.generation != nil else { return gateway.respond(id: p.id, result: result) }
+        Task {
+            do { try await api.answer(p, with: answer) }
+            catch let e as RPCError where e.isStaleFence || e.message == "not_found" { }  // answered elsewhere, or timed out
+            catch { report(error) }
+        }
     }
 
     /// Locks the answer to the current question (nil skips it). The last one settles the request on the gateway.
     func answerClarify(_ answer: String?) {
         guard let p = activePrompt, case .clarify(var qs) = p.kind,
               let i = qs.firstIndex(where: { !$0.locked }) else { return }
+        if p.generation != nil { return settle(p, answer: answer ?? "", result: [:]) }
         let qid = qs[i].id
         qs[i].locked = true
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
@@ -1050,8 +1071,7 @@ final class ChatStore {
     /// Dismisses every remaining question; Hermes carries on without the answers.
     func cancelClarify() {
         guard let p = activePrompt, case .clarify = p.kind else { return }
-        gateway.respond(id: p.id, result: [:])
-        removePrompt(p.id)
+        settle(p, answer: "", result: [:])
     }
 
     /// Sends a password, secret or code. An empty value tells Hermes the user skipped it.
@@ -1078,6 +1098,7 @@ final class ChatStore {
     private func resetChatState() {
         usage = nil
         contextSlices = []
+        deliveryUnsent = false
         cancelQueuedSend(markFailed: false)
         if editingMessageId != nil {
             draft = editStash?.draft ?? ""
@@ -1192,7 +1213,8 @@ final class ChatStore {
             let chunk = p["text"] as? String ?? ""
             if streamingIndex == nil { beginAssistant() }
             if let i = streamingIndex, i < messages.count { messages[i].text += chunk }
-        case "reasoning.delta", "thinking.delta":
+        // `thinking.delta` is left out: it's the terminal's spinner text ("(◕‿◕) pondering…"), not reasoning.
+        case "reasoning.delta":
             if streamingIndex == nil { beginAssistant() }
             if let i = streamingIndex, i < messages.count { messages[i].reasoning += p["text"] as? String ?? "" }
         case "message.complete":
@@ -1224,6 +1246,20 @@ final class ChatStore {
                 withAnimation(.snappy) { currentTitle = t }
                 if let key = p["session_id"] as? String, let i = sessions.firstIndex(where: { $0.id == key }) { sessions[i].title = t }
             }
+        case "session.updated":
+            if p["operation"] as? String == "rename", let t = p["title"] as? String { withAnimation(.snappy) { currentTitle = t } }
+        case "sessions.changed":
+            // The authority names a new chat a moment after its first reply, and only says that the list changed.
+            guard currentTitle.isEmpty, !isBusy, !messages.isEmpty, titleRefresh == nil else { return }
+            titleRefresh = Task {
+                try? await Task.sleep(for: .seconds(1))
+                await refreshSessions()
+                titleRefresh = nil
+            }
+        case "approval.request", "clarify.request":
+            if let prompt = GatewayPrompt(kind: String(type.prefix { $0 != "." }), sessionId: sid, prompt: p) { show(prompt) }
+        case "approval.settled", "clarify.settled":
+            if let id = p["prompt_id"] as? String { removePrompt(id) }
         case "request.cancel":
             // Timed out, interrupted, or answered somewhere else (the Hermes app, another window).
             if let id = p["id"] as? String { removePrompt(id) }
@@ -1256,9 +1292,10 @@ final class ChatStore {
         if let final = p["text"] as? String, !final.isEmpty { messages[i].text = final }
         if let err = p["error"] as? String, !err.isEmpty {
             messages[i].failed = true
-            messages[i].text += (messages[i].text.isEmpty ? "" : "\n\n") + "⚠️ " + err
+            if !messages[i].text.contains(err) { messages[i].text += (messages[i].text.isEmpty ? "" : "\n\n") + "⚠️ " + err }
         }
         let status = p["status"] as? String ?? ""
+        if status == "error" { messages[i].failed = true }  // the text already says what went wrong
         if messages[i].text.isEmpty {
             messages[i].text = status == "interrupted" ? "_Stopped._" : (messages[i].tools.isEmpty ? "_No response._" : "")
         }
@@ -1268,8 +1305,9 @@ final class ChatStore {
             self.status = ""
         }
         let reply = messages[i].text
+        let failed = messages[i].failed
         streamingIndex = nil
-        if status != "interrupted" { announceReply(reply, failed: !(p["error"] as? String ?? "").isEmpty) }
+        if status != "interrupted" { announceReply(reply, failed: failed) }
         Task { await refreshSessions() }
         if voice.isConversing || (prefs.speakReplies && voice.lastTurnWasVoice) {
             voice.speak(reply)
@@ -1285,16 +1323,20 @@ final class ChatStore {
         if let prompt = GatewayPrompt(id: id, method: method, params: params) {
             // A question from a chat that isn't open comes back in its open_requests when it is.
             if let sid = sessionId, !prompt.sessionId.isEmpty, prompt.sessionId != sid { return }
-            let isNew = !prompts.contains { $0.id == id }
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                if let i = prompts.firstIndex(where: { $0.id == id }) { prompts[i] = prompt } else { prompts.append(prompt) }
-            }
-            if isNew { announcePrompt(prompt) }
+            show(prompt)
         } else if Self.windowRequests.contains(method) {
             gateway.respondError(id: id, code: 4404, message: "Float has no window for '\(method)'.")
         } else {
             gateway.respondError(id: id, code: -32601, message: "Float can't show '\(method)'.")
         }
+    }
+
+    private func show(_ prompt: GatewayPrompt) {
+        let isNew = !prompts.contains { $0.id == prompt.id }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+            if let i = prompts.firstIndex(where: { $0.id == prompt.id }) { prompts[i] = prompt } else { prompts.append(prompt) }
+        }
+        if isNew { announcePrompt(prompt) }
     }
 
     func report(_ error: Error) {

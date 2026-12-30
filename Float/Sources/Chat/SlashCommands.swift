@@ -80,14 +80,39 @@ extension ChatStore {
             newChat()
             return
         }
+        // The session authority leaves these to the client.
+        if gateway.hasSessionAuthority {
+            switch name {
+            case "retry": return regenerate()
+            case "stop": return interrupt()
+            default: break
+            }
+        }
+        // Done here so the undone turn leaves the panel too; its text comes back to edit and resend.
+        if name == "undo", arg.isEmpty {
+            Task { do { try await undoLastMessage() } catch { report(error) } }
+            return
+        }
         if depth == 0 {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-                messages.append(ChatMessage(role: .user, text: command))
+                messages.append(ChatMessage(role: .user, text: command, isCommand: true))
             }
         }
         Task {
             do {
                 let sid = try await ensureSession()
+                switch try await api.slashEdit(name, arg: arg, in: sid) {
+                case .output(let text):
+                    commandOutput(text)
+                    await refreshModels()
+                    await refreshUsage()
+                    return
+                case .open(let id):
+                    openSession(id: id, title: arg)
+                    await refreshSessions()
+                    return
+                case nil: break
+                }
                 let result: JSON
                 do {
                     result = try await gateway.call("slash.exec", ["session_id": sid, "command": body])

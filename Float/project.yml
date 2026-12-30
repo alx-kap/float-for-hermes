@@ -41,3 +41,20 @@ targets:
         PRODUCT_MODULE_NAME: FloatApp
         ENABLE_APP_SANDBOX: NO
         GENERATE_INFOPLIST_FILE: NO
+    scheme:
+      testTargets:
+        - FloatTests
+  # Compiles the sources itself instead of running inside Float.app, so tests never touch
+  # your real preferences, Keychain or hotkey.
+  FloatTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests
+      - path: Sources
+        excludes:
+          - App/FloatApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alexk.float.tests
+        GENERATE_INFOPLIST_FILE: YES

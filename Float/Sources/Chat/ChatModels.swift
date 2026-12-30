@@ -135,6 +135,8 @@ struct ChatMessage: Identifiable, Equatable {
     var failed = false
     /// A user message waiting for the connection to come back.
     var queued = false
+    /// A slash command you ran: shown like a message, but it's not a turn to retry or edit.
+    var isCommand = false
     /// Voice mode's message while you're still saying it. Sending keeps its id, so the bubble
     /// stays put and just turns into a sent message.
     var isDraft = false
@@ -204,10 +206,29 @@ struct GatewayPrompt: Identifiable, Equatable {
         case secret(SecretPrompt)
     }
 
-    let id: String          // server request id (srq-…)
+    let id: String          // server request id (srq-…), or the prompt id when `generation` is set
     let method: String
     let sessionId: String
     var kind: Kind
+    /// Set for a prompt that came as an event: it's answered with a call naming the turn that asked, not a response.
+    var generation: Int?
+    /// The numbers of the scheduled jobs one approval covers, when it covers several.
+    var jobs: [Int] = []
+
+    /// A prompt from an `approval.request` / `clarify.request` event, or from a reopened chat's `prompts`.
+    init?(kind: String, sessionId: String, prompt: JSON) {
+        guard let id = prompt["prompt_id"] as? String,
+              let generation = (prompt["execution_generation"] as? NSNumber)?.intValue else { return nil }
+        var params = prompt
+        params["session_id"] = sessionId
+        if kind == "clarify" {
+            var question = prompt
+            question["qid"] = id
+            params["questions"] = [question]
+        }
+        self.init(id: id, method: kind, params: params)
+        self.generation = generation
+    }
 
     /// Nil for request kinds Float can't show.
     init?(id: String, method: String, params: JSON) {
@@ -218,7 +239,13 @@ struct GatewayPrompt: Identifiable, Equatable {
         switch method {
         case "approval":
             let choices = (params["choices"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? ["once", "deny"]
-            kind = .approval(command: str("command"),
+            let listed = params["jobs"] as? [JSON] ?? []
+            jobs = listed.compactMap { ($0["index"] as? NSNumber)?.intValue }
+            // Allowing the card allows every job on it, so name them all.
+            let names = listed.compactMap { job in
+                [job["name"], job["summary"]].compactMap { $0 as? String }.first { !$0.isEmpty }.map { "• " + $0 }
+            }
+            kind = .approval(command: ([str("command")] + names).filter { !$0.isEmpty }.joined(separator: "\n"),
                              description: str("description").isEmpty ? "Hermes wants to run a command" : str("description"),
                              choices: choices)
         case "clarify":
@@ -336,7 +363,7 @@ struct SessionSummary: Identifiable, Equatable {
 
     /// Where the chat started, when it wasn't one of the Hermes apps (e.g. "Telegram").
     var sourceLabel: String? {
-        ["", "desktop", "tui", "cli", "unknown", "api"].contains(source) ? nil : source.capitalized
+        ["", "desktop", "gui", "local", "tui", "cli", "unknown", "api"].contains(source) ? nil : source.capitalized
     }
 
     /// "9:41", "Yesterday", "Tuesday", "12 Oct", "12 Oct 2025", like Mail and Messages.

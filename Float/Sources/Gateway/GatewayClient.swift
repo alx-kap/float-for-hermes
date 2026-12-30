@@ -6,7 +6,9 @@ typealias JSON = [String: Any]
 struct RPCError: LocalizedError {
     let code: Int
     let message: String
-    var errorDescription: String? { message }
+    /// The gateway's hint that goes with a bare reason code.
+    var detail: String?
+    var errorDescription: String? { Self.readable(message, detail: detail) }
 }
 
 /// JSON-RPC 2.0 over the gateway's `/api/ws` WebSocket (the same `tui_gateway` surface the
@@ -20,11 +22,14 @@ final class GatewayClient {
 
     private(set) var state: State = .idle
     private(set) var version = ""
+    /// The gateway serves chats through its session authority, which has its own methods (see `SessionAPI`).
+    private(set) var hasSessionAuthority = false
 
     /// (type, sessionId, payload)
     @ObservationIgnored var onEvent: ((String, String, JSON) -> Void)?
     /// (requestId, method, params)
     @ObservationIgnored var onServerRequest: ((String, String, JSON) -> Void)?
+    /// A new connection replaced a lost one. Called before anything waiting on the connection goes on.
     @ObservationIgnored var onReconnect: (() -> Void)?
 
     @ObservationIgnored private let auth: AuthManager
@@ -39,6 +44,8 @@ final class GatewayClient {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var retryDelay: Double = 1
     @ObservationIgnored private var retriedAuth = false
+    @ObservationIgnored private var hasConnected = false
+    @ObservationIgnored var connectTimeout: Double = 15
 
     init(auth: AuthManager) { self.auth = auth }
 
@@ -60,6 +67,7 @@ final class GatewayClient {
         task = nil
         pingTask?.cancel()
         failAll(RPCError(code: -1, message: "Disconnected"))
+        hasConnected = false
         state = .idle
     }
 
@@ -89,8 +97,11 @@ final class GatewayClient {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await self.waitReady() }
                 group.addTask {
-                    try await Task.sleep(for: .seconds(15))
-                    throw RPCError(code: -2, message: "Timed out connecting to Hermes")
+                    try await Task.sleep(for: .seconds(self.connectTimeout))
+                    let timeout = RPCError(code: -2, message: "Timed out connecting to Hermes")
+                    // The group waits for `waitReady` too, so let go of it or this never returns.
+                    await self.failWaiters(timeout)
+                    throw timeout
                 }
                 try await group.next()
                 group.cancelAll()
@@ -104,8 +115,16 @@ final class GatewayClient {
         state = .connected
         retryDelay = 1
         retriedAuth = false
+        if hasConnected { onReconnect?() }
+        hasConnected = true
         _ = try? await call("client.capabilities", ["server_requests": true])
         startPing(gen: gen)
+    }
+
+    private func failWaiters(_ error: Error) {
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        waiters.forEach { $0.resume(throwing: error) }
     }
 
     private func waitReady() async throws {
@@ -151,7 +170,6 @@ final class GatewayClient {
                 do {
                     try await self.open(forceRefresh: true)
                     waiters.forEach { $0.resume() }
-                    self.onReconnect?()
                 } catch {
                     self.state = .needsSignIn
                     waiters.forEach { $0.resume(throwing: AuthError.sessionExpired) }
@@ -159,7 +177,11 @@ final class GatewayClient {
             }
             return
         }
-        let msg = code == 4403 ? "The gateway refused this connection (chat disabled?)" : error.localizedDescription
+        let msg = switch code {
+        case 4403: "The gateway refused this connection (chat disabled?)"
+        case 4513, 4514: "The Hermes server is up, but its gateway isn't answering. Check that it's running."
+        default: error.localizedDescription
+        }
         waiters.forEach { $0.resume(throwing: RPCError(code: code, message: msg)) }
         failAll(RPCError(code: code, message: msg))
         if state == .connected {
@@ -176,7 +198,6 @@ final class GatewayClient {
             guard self.state != .connected, self.state != .needsSignIn else { return }
             do {
                 try await self.ensureConnected()
-                self.onReconnect?()
             } catch {
                 if self.state != .needsSignIn { self.scheduleReconnect() }
             }
@@ -211,6 +232,7 @@ final class GatewayClient {
                 let sid = params["session_id"] as? String ?? ""
                 let payload = params["payload"] as? JSON ?? [:]
                 if type == "gateway.ready" {
+                    hasSessionAuthority = payload["session_authority"] as? Bool ?? false
                     let waiters = readyWaiters
                     readyWaiters.removeAll()
                     waiters.forEach { $0.resume() }
@@ -225,7 +247,8 @@ final class GatewayClient {
         guard let id = (obj["id"] as? NSNumber)?.intValue, let cont = pending.removeValue(forKey: id) else { return }
         if let err = obj["error"] as? JSON {
             cont.resume(throwing: RPCError(code: (err["code"] as? NSNumber)?.intValue ?? 0,
-                                           message: err["message"] as? String ?? "Gateway error"))
+                                           message: err["message"] as? String ?? "Gateway error",
+                                           detail: (err["data"] as? JSON)?["detail"] as? String))
         } else {
             cont.resume(returning: obj["result"] as? JSON ?? [:])
         }

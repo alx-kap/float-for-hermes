@@ -59,6 +59,12 @@ final class AuthManager {
 
     #if DEBUG
     func previewSignIn() { isSignedIn = true }
+
+    /// Signs in with a token that never touches the Keychain, for tests.
+    func signInForTests(token: String) throws {
+        tokens = try TokenSet(json: ["access_token": token])
+        isSignedIn = true
+    }
     #endif
 
     func reload() {
