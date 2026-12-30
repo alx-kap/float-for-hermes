@@ -9,7 +9,8 @@ xcodebuild -project Float.xcodeproj -scheme Float -configuration Release -derive
 APP="$BUILD/Build/Products/Release/Float.app"
 codesign --force --deep -s - "$APP"
 mkdir -p ../dist && rm -f ../dist/Float.zip
-ditto -c -k --keepParent "$APP" ../dist/Float.zip
+# No extended attributes: `unzip` turns them into ._ files, which break the signature.
+ditto -c -k --norsrc --noextattr --keepParent "$APP" ../dist/Float.zip
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 echo "Built dist/Float.zip (version $VERSION)"
 shasum -a 256 ../dist/Float.zip
